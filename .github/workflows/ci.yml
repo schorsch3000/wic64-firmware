@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Superseded branch builds are cancelled, master and tag builds always finish
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Pull requests from branches of this repository are already built on push
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    container: espressif/idf:v4.4.6
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history and tags are required to derive the version
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Mark workspace as safe for git
+        # The container runs as root, the workspace is owned by the runner user
+        run: git config --global --add safe.directory '*'
+
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ github.ref_name }}-
+            ccache-master-
+            ccache-
+
+      - name: Build
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py build
+
+      - name: Determine version
+        id: version
+        run: |
+          version="$(sed -n 's/^#define WIC64_VERSION_STRING "\(.*\)"$/\1/p' generated-version.h)"
+          echo "Firmware version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify version matches tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [ "${{ steps.version.outputs.version }}" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Firmware version '${{ steps.version.outputs.version }}' does not match tag '$GITHUB_REF_NAME'"
+            exit 1
+          fi
+
+      # Host based test suite goes here (planned)
+
+      - name: Create release tarball
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          . "$IDF_PATH/export.sh"
+          mkdir -p dist
+          OUTDIR=dist ./make-release-tarball.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wic64-${{ steps.version.outputs.version }}
+          if-no-files-found: error
+          path: |
+            build/wic64.bin
+            build/wic64.elf
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/ota_data_initial.bin
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: release-tarball
+          if-no-files-found: error
+          path: dist/*.tar.gz
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-tarball
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" *.tar.gz \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --generate-notes
+
+  webhook:
+    # master pushes go to the dev portal, tags go to all targets
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/'))
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(startsWith(github.ref, 'refs/tags/') && '["dev-portal","prod-portal","usb-flasher"]' || '["dev-portal"]') }}
+    environment: ${{ matrix.target }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wic64-${{ needs.build.outputs.version }}
+
+      - name: Push firmware to ${{ matrix.target }}
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if [[ ! "$WEBHOOK_URL" =~ ^https?:// ]]; then
+            echo "::notice::WEBHOOK_URL for ${{ matrix.target }} is not configured, skipping"
+            exit 0
+          fi
+
+          sha256="$(sha256sum wic64.bin | cut -d' ' -f1)"
+
+          curl --fail-with-body --silent --show-error --retry 3 \
+            -X POST \
+            -H "Authorization: Bearer $WEBHOOK_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-WiC64-Version: $VERSION" \
+            -H "X-WiC64-Commit: $GITHUB_SHA" \
+            -H "X-WiC64-Sha256: $sha256" \
+            --data-binary @wic64.bin \
+            "$WEBHOOK_URL"
