@@ -141,7 +141,8 @@ jobs:
 
       - name: Push firmware to ${{ matrix.target }}
         env:
-          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          # The URL may be set as an environment variable or as a secret
+          WEBHOOK_URL: ${{ vars.WEBHOOK_URL || secrets.WEBHOOK_URL }}
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
