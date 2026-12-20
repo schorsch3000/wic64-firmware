@@ -18,12 +18,13 @@ execute_process(
     OUTPUT_VARIABLE VERSION_DESCRIBE
     OUTPUT_STRIP_TRAILING_WHITESPACE
     RESULT_VARIABLE VERSION_DESCRIBE_RESULT
-    ERROR_QUIET)
+    ERROR_VARIABLE VERSION_DESCRIBE_ERROR
+    ERROR_STRIP_TRAILING_WHITESPACE)
 
 if(NOT VERSION_DESCRIBE_RESULT EQUAL 0 OR
    NOT VERSION_DESCRIBE MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)-([0-9]+)-(g[0-9a-f]+)(-dirty)?$")
     message(FATAL_ERROR
-        "Unable to derive the firmware version from git (got '${VERSION_DESCRIBE}'). "
+        "Unable to derive the firmware version from git (got '${VERSION_DESCRIBE}' ${VERSION_DESCRIBE_ERROR}). "
         "Make sure the release tags are available, e.g. 'git fetch --tags', "
         "and the clone is not shallow.")
 endif()
